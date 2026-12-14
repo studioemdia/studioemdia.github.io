@@ -1,6 +1,6 @@
 "use client";
 
-import { ChangeEvent, FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { ChangeEvent, FormEvent, createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownRight, ArrowUpRight, Banknote, Box, CalendarDays, CalendarPlus, ChevronLeft, Clock3,
   ChevronRight, CircleDollarSign, LayoutDashboard, Loader2, PackagePlus,
@@ -161,8 +161,11 @@ function Field({ id, label, hint, children }: { id: string; label: string; hint?
   return <div className="field-group"><Label htmlFor={id}>{label}</Label>{children}{hint ? <span className="field-hint">{hint}</span> : null}</div>;
 }
 
-async function requestJson(url: string, init?: RequestInit) {
-  return studioRequest(url, init);
+const StudioOwner = createContext<string | undefined>(undefined);
+
+function useStudioRequest() {
+  const ownerId = useContext(StudioOwner);
+  return (url: string, init?: RequestInit) => studioRequest(url, init, ownerId);
 }
 
 function excelDate(value: string) {
@@ -297,7 +300,15 @@ async function downloadBackup(data: StudioData) {
   }
 }
 
-export function StudioDashboard({ userEmail, onSignOut, testEnvironment = false }: { userEmail: string; onSignOut: () => void; testEnvironment?: boolean }) {
+type DashboardProps = { userEmail: string; onSignOut: () => void; testEnvironment?: boolean; ownerId?: string };
+
+export function StudioDashboard(props: DashboardProps) {
+  return <StudioOwner.Provider value={props.ownerId}><StudioDashboardView key={props.ownerId} {...props} /></StudioOwner.Provider>;
+}
+
+function StudioDashboardView({ userEmail, onSignOut, testEnvironment = false }: DashboardProps) {
+  const requestJson = useStudioRequest();
+  const ownerId = useContext(StudioOwner);
   const [data, setData] = useState<StudioData | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
@@ -317,20 +328,20 @@ export function StudioDashboard({ userEmail, onSignOut, testEnvironment = false 
   const [saving, setSaving] = useState(false);
   const [updatingAppointmentId, setUpdatingAppointmentId] = useState<number | null>(null);
 
-  const loadData = async () => {
+  const loadData = useCallback(async () => {
     setLoadError("");
     try {
-      setData(await getStudioData());
+      setData(await getStudioData(ownerId));
     } catch (error) { setLoadError(error instanceof Error ? error.message : "Não foi possível carregar seus dados."); }
     finally { setLoading(false); }
-  };
+  }, [ownerId]);
 
   useEffect(() => {
     void loadData();
     const refresh = () => void loadData();
     window.addEventListener("studio-data-changed", refresh);
     return () => window.removeEventListener("studio-data-changed", refresh);
-  }, []);
+  }, [loadData]);
 
   const monthAppointments = useMemo(() => data?.appointments.filter((item) => item.serviceDate.startsWith(selectedMonth)) ?? [], [data, selectedMonth]);
   const monthExpenses = useMemo(() => data?.expenses.filter((item) => item.expenseDate.startsWith(selectedMonth)) ?? [], [data, selectedMonth]);
@@ -396,7 +407,7 @@ export function StudioDashboard({ userEmail, onSignOut, testEnvironment = false 
           <TabsTrigger value="gastos"><ReceiptText /><span>Gastos</span></TabsTrigger>
           <TabsTrigger value="produtos"><Box /><span>Produtos</span></TabsTrigger>
         </TabsList>
-        <div className="sidebar-actions"><button className="settings-link" type="button" onClick={() => setSettingsOpen(true)}><Settings aria-hidden="true" /><span>Configurações</span></button><button className="logout-link" type="button" onClick={onSignOut} title={userEmail}><LogOut aria-hidden="true" /><span>Sair</span></button></div>
+        <div className="sidebar-actions"><button className="settings-link" type="button" onClick={() => setSettingsOpen(true)}><Settings aria-hidden="true" /><span>Configurações</span></button><button className="logout-link" type="button" onClick={onSignOut} title={userEmail}><LogOut aria-hidden="true" /><span>{ownerId ? "Voltar ao painel" : "Sair"}</span></button></div>
       </aside>
 
       <main className="workspace">
@@ -404,7 +415,7 @@ export function StudioDashboard({ userEmail, onSignOut, testEnvironment = false 
           <div className="topbar-title"><div className="mobile-brand"><StudioBrand compact /></div>{testEnvironment ? <span className="test-badge test-badge--topbar">V2 · Testes</span> : null}<p className="eyebrow">Visão do mês</p><h1>{monthName.format(selectedMonthDate)}</h1></div>
           <div className="topbar-actions">
             <div className="month-switcher" aria-label="Escolher mês"><button type="button" onClick={() => moveMonth(-1)} aria-label="Mês anterior"><ChevronLeft /></button><button type="button" onClick={() => setSelectedMonth(monthKey())}>Hoje</button><button type="button" onClick={() => moveMonth(1)} aria-label="Próximo mês"><ChevronRight /></button></div>
-            <Button className="report-action" variant="outline" onClick={printMonthlyReport}><Printer /> Relatório</Button><Button className="primary-action" onClick={() => setAppointmentOpen(true)}><Plus /> Novo atendimento</Button><button className="topbar-logout" type="button" onClick={onSignOut} aria-label="Sair da conta"><LogOut /></button>
+            <Button className="report-action" variant="outline" onClick={printMonthlyReport}><Printer /> Relatório</Button><Button className="primary-action" onClick={() => setAppointmentOpen(true)}><Plus /> Novo atendimento</Button><button className="topbar-logout" type="button" onClick={onSignOut} aria-label={ownerId ? "Voltar ao painel administrativo" : "Sair da conta"}><LogOut /></button>
           </div>
         </header>
 
@@ -513,6 +524,7 @@ function EmptyState({ icon, title, text, action, onAction }: { icon: React.React
 function LoadingView() { return <div className="page-content loading-view" aria-label="Carregando"><div className="summary-grid">{[0,1,2,3].map((item) => <Skeleton className="h-40 rounded-[24px]" key={item} />)}</div><div className="dashboard-grid"><Skeleton className="h-64 rounded-[24px]" /><Skeleton className="h-64 rounded-[24px]" /></div><Skeleton className="h-72 rounded-[24px]" /></div>; }
 
 function PaymentDialog({ appointment, onOpenChange, onSaved }: { appointment: Appointment | null; onOpenChange: (open: boolean) => void; onSaved: () => Promise<void> }) {
+  const requestJson = useStudioRequest();
   const [saving, setSaving] = useState(false);
   const [editingPayment, setEditingPayment] = useState<Payment | null>(null);
   const [deletingPaymentId, setDeletingPaymentId] = useState<number | null>(null);
@@ -554,6 +566,7 @@ function PaymentDialog({ appointment, onOpenChange, onSaved }: { appointment: Ap
 }
 
 function ClientDialog({ open, onOpenChange, client, onSaved }: { open: boolean; onOpenChange: (open: boolean) => void; client: Client | null; onSaved: () => Promise<void> }) {
+  const requestJson = useStudioRequest();
   const [saving, setSaving] = useState(false);
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -581,6 +594,7 @@ function ClientDialog({ open, onOpenChange, client, onSaved }: { open: boolean; 
 }
 
 function AppointmentDialog({ open, onOpenChange, appointment, services, clients, products, onSaved, onAddClient }: { open: boolean; onOpenChange: (open: boolean) => void; appointment: Appointment | null; services: string[]; clients: Client[]; products: Product[]; onSaved: () => Promise<void>; onAddClient: () => void }) {
+  const requestJson = useStudioRequest();
   const [selected, setSelected] = useState<number[]>([]);
   const [productsChanged, setProductsChanged] = useState(false);
   const [selectedServices, setSelectedServices] = useState<string[]>([]);
@@ -643,6 +657,7 @@ function AppointmentDialog({ open, onOpenChange, appointment, services, clients,
 }
 
 function ExpenseDialog({ open, onOpenChange, onSaved }: { open: boolean; onOpenChange: (open: boolean) => void; onSaved: () => Promise<void> }) {
+  const requestJson = useStudioRequest();
   const [saving, setSaving] = useState(false);
   const submit = async (event: FormEvent<HTMLFormElement>) => { event.preventDefault(); const formElement = event.currentTarget; const form = new FormData(formElement); setSaving(true); try { await requestJson("/api/expenses", { method: "POST", body: JSON.stringify({ description: form.get("description"), category: form.get("category"), expenseDate: form.get("expenseDate"), amountCents: cents(String(form.get("expenseAmount") ?? "")) }) }); toast.success("Gasto adicionado."); formElement.reset(); onOpenChange(false); await onSaved(); } catch (error) { toast.error(error instanceof Error ? error.message : "Não foi possível salvar."); } finally { setSaving(false); } };
   return <Dialog open={open} onOpenChange={onOpenChange}><DialogContent className="form-dialog form-dialog--small"><DialogHeader><DialogTitle>Adicionar gasto</DialogTitle><DialogDescription>Compras de estoque e equipamentos entram nas saídas de caixa. Registre o uso de produtos no atendimento.</DialogDescription></DialogHeader><form onSubmit={submit} className="form-grid">
@@ -655,6 +670,7 @@ function ExpenseDialog({ open, onOpenChange, onSaved }: { open: boolean; onOpenC
 }
 
 function ProductDialog({ open, onOpenChange, product, onSaved }: { open: boolean; onOpenChange: (open: boolean) => void; product: Product | null; onSaved: () => Promise<void> }) {
+  const requestJson = useStudioRequest();
   const [saving, setSaving] = useState(false);
   const [preview, setPreview] = useState({ price: "", total: "", use: "" });
   useEffect(() => {
@@ -680,9 +696,11 @@ function ProductDialog({ open, onOpenChange, product, onSaved }: { open: boolean
 }
 
 function SettingsDialog({ open, onOpenChange, data, onSaved, onChangePassword }: { open: boolean; onOpenChange: (open: boolean) => void; data: StudioData; onSaved: () => Promise<void>; onChangePassword: () => void }) {
+  const requestJson = useStudioRequest();
   const { theme = "system", setTheme } = useTheme();
   const [saving, setSaving] = useState(false);
   const [importing, setImporting] = useState(false);
+  const managingAnotherAccount = Boolean(useContext(StudioOwner));
   const [pendingBackup, setPendingBackup] = useState<StudioBackup | null>(null);
   const [backupFileName, setBackupFileName] = useState("");
   const backupInputRef = useRef<HTMLInputElement>(null);
@@ -734,9 +752,9 @@ function SettingsDialog({ open, onOpenChange, data, onSaved, onChangePassword }:
     <Field id="monthlyGoal" label="Meta de faturamento mensal"><div className="money-input"><span>R$</span><input id="monthlyGoal" name="monthlyGoal" inputMode="decimal" required defaultValue={(data.settings.monthlyGoalCents / 100).toFixed(2).replace(".", ",")} /></div></Field>
     <Field id="reservePercent" label="Porcentagem para reserva" hint="Ex.: 10 significa guardar 10% do faturamento"><div className="percent-input"><input id="reservePercent" name="reservePercent" type="number" min="0" max="100" step="0.5" defaultValue={data.settings.reservePercent} required /><span>%</span></div></Field>
     <div className="backup-box"><div><strong>Exportar dados</strong><span>Baixe manualmente um arquivo Excel organizado em abas, com resumo, clientes, atendimentos, pagamentos, gastos, produtos e configurações.</span></div><Button type="button" variant="outline" onClick={() => void downloadBackup(data)}><Download /> Exportar Excel</Button></div>
-    <div className="backup-box backup-box--import"><div><strong>Importar dados</strong><span>Selecione um backup Excel criado pelo Studio em Dia. O sistema adiciona somente o que estiver faltando e mantém os registros atuais.</span></div><input ref={backupInputRef} className="backup-file-input" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onChange={(event) => void selectBackup(event)} /><Button type="button" variant="outline" disabled={saving || importing} onClick={() => backupInputRef.current?.click()}><Upload /> Escolher backup</Button></div>
+    {!managingAnotherAccount ? <div className="backup-box backup-box--import"><div><strong>Importar dados</strong><span>Selecione um backup Excel criado pelo Studio em Dia. O sistema adiciona somente o que estiver faltando e mantém os registros atuais.</span></div><input ref={backupInputRef} className="backup-file-input" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onChange={(event) => void selectBackup(event)} /><Button type="button" variant="outline" disabled={saving || importing} onClick={() => backupInputRef.current?.click()}><Upload /> Escolher backup</Button></div> : null}
     {pendingBackup ? <div className="import-preview" role="status"><div><strong>Backup pronto para importar</strong><span>{backupFileName} · {totalPending} registros</span></div><ul><li>{pendingBackup.clients.length} clientes</li><li>{pendingBackup.appointments.length} atendimentos</li><li>{pendingBackup.payments.length} pagamentos</li><li>{pendingBackup.expenses.length} gastos</li><li>{pendingBackup.products.length} produtos</li></ul><p>Nada será apagado ou substituído. A importação será salva por inteiro ou desfeita se houver erro. Se a conexão cair, você poderá repetir o mesmo arquivo com segurança.</p><div className="import-preview__actions"><Button type="button" variant="ghost" disabled={importing} onClick={() => { setPendingBackup(null); setBackupFileName(""); }}>Cancelar</Button><Button type="button" disabled={importing} onClick={() => void confirmImport()}>{importing ? <Loader2 className="animate-spin" /> : <Upload />} Confirmar importação</Button></div></div> : null}
-    <div className="backup-box security-box"><div><strong>Segurança da conta</strong><span>Troque a senha sem alterar clientes, atendimentos, produtos ou qualquer outro dado do studio.</span></div><Button type="button" variant="outline" onClick={onChangePassword}><KeyRound /> Alterar senha</Button></div>
+    {!managingAnotherAccount ? <div className="backup-box security-box"><div><strong>Segurança da conta</strong><span>Troque a senha sem alterar clientes, atendimentos, produtos ou qualquer outro dado do studio.</span></div><Button type="button" variant="outline" onClick={onChangePassword}><KeyRound /> Alterar senha</Button></div> : null}
     <DialogFooter className="form-footer"><Button type="button" variant="ghost" disabled={importing} onClick={() => onOpenChange(false)}>Cancelar</Button><Button type="submit" disabled={saving || importing}>{saving ? <Loader2 className="animate-spin" /> : <Target />} Salvar preferências</Button></DialogFooter>
   </form></DialogContent></Dialog>;
 }

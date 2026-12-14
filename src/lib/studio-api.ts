@@ -48,10 +48,11 @@ function productPayload(payload: Record<string, unknown>) {
   return { name, purchase_price_cents: purchasePriceCents, total_amount: totalAmount, unit, use_per_service: usePerService };
 }
 
-async function productSelection(value: unknown) {
+async function productSelection(value: unknown, ownerId?: string) {
   const productIds = [...new Set(Array.isArray(value) ? value.filter((item): item is number => Number.isInteger(item) && item > 0) : [])];
   if (!productIds.length) return { productIds, productCostCents: 0 };
-  const result = await supabase.from("products").select("id,purchase_price_cents,total_amount,use_per_service").in("id", productIds);
+  const query = supabase.from("products").select("id,purchase_price_cents,total_amount,use_per_service").in("id", productIds);
+  const result = await forOwner(query, ownerId);
   fail(result.error);
   if ((result.data ?? []).length !== productIds.length) throw new Error("Um dos produtos selecionados não está mais disponível.");
   return {
@@ -104,14 +105,20 @@ function expenseFromRow(item: ExpenseRow) {
   return { id: item.id, description: item.description, category: item.category, expenseDate: item.expense_date, amountCents: item.amount_cents };
 }
 
-export async function getStudioData() {
+function forOwner<T>(query: T, ownerId?: string): T {
+  if (!ownerId) return query;
+  const filter = query as T & { eq(column: "user_id", value: string): T };
+  return filter.eq("user_id", ownerId);
+}
+
+export async function getStudioData(ownerId?: string) {
   const [clientsResult, productsResult, appointmentsResult, paymentsResult, expensesResult, settingsResult] = await Promise.all([
-    supabase.from("clients").select("id,name,phone,notes,created_at").order("name", { ascending: true }),
-    supabase.from("products").select("id,name,purchase_price_cents,total_amount,unit,use_per_service").order("created_at", { ascending: false }),
-    supabase.from("appointments").select("id,client_id,client_name,service,service_date,service_time,status,amount_cents,product_ids,product_cost_cents,extra_cost_cents,payment_fee_cents").order("service_date", { ascending: false }).order("service_time", { ascending: false }).order("id", { ascending: false }),
-    supabase.from("payments").select("id,appointment_id,amount_cents,kind,paid_at,note").order("paid_at", { ascending: false }).order("created_at", { ascending: false }),
-    supabase.from("expenses").select("id,description,category,expense_date,amount_cents").order("expense_date", { ascending: false }),
-    supabase.from("studio_settings").select("monthly_goal_cents,reserve_percent").maybeSingle(),
+    forOwner(supabase.from("clients").select("id,name,phone,notes,created_at").order("name", { ascending: true }), ownerId),
+    forOwner(supabase.from("products").select("id,name,purchase_price_cents,total_amount,unit,use_per_service").order("created_at", { ascending: false }), ownerId),
+    forOwner(supabase.from("appointments").select("id,client_id,client_name,service,service_date,service_time,status,amount_cents,product_ids,product_cost_cents,extra_cost_cents,payment_fee_cents").order("service_date", { ascending: false }).order("service_time", { ascending: false }).order("id", { ascending: false }), ownerId),
+    forOwner(supabase.from("payments").select("id,appointment_id,amount_cents,kind,paid_at,note").order("paid_at", { ascending: false }).order("created_at", { ascending: false }), ownerId),
+    forOwner(supabase.from("expenses").select("id,description,category,expense_date,amount_cents").order("expense_date", { ascending: false }), ownerId),
+    forOwner(supabase.from("studio_settings").select("monthly_goal_cents,reserve_percent"), ownerId).maybeSingle(),
   ]);
   fail(clientsResult.error); fail(productsResult.error); fail(appointmentsResult.error); fail(paymentsResult.error); fail(expensesResult.error); fail(settingsResult.error);
   const settings = settingsResult.data as SettingsRow | null;
@@ -127,6 +134,7 @@ export async function getStudioData() {
     },
   };
 }
+
 
 export async function importStudioBackup(backup: StudioBackup): Promise<StudioImportResult> {
   const { data: authData, error: authError } = await supabase.auth.getUser();
@@ -150,21 +158,22 @@ export async function importStudioBackup(backup: StudioBackup): Promise<StudioIm
   return { added: data.added, kept: data.kept };
 }
 
-export async function studioRequest(url: string, init?: RequestInit) {
+export async function studioRequest(url: string, init?: RequestInit, ownerId?: string) {
+  const owner = ownerId ? { user_id: ownerId } : {};
   const method = init?.method ?? "GET";
   const payload = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
   const path = new URL(url, window.location.origin);
 
   if (method === "POST" && path.pathname.endsWith("/appointments")) {
-    const { productIds, productCostCents } = await productSelection(payload.productIds);
+    const { productIds, productCostCents } = await productSelection(payload.productIds, ownerId);
     const clientId = Number(payload.clientId);
-    const clientResult = await supabase.from("clients").select("id,name").eq("id", clientId).maybeSingle();
+    const clientResult = await forOwner(supabase.from("clients").select("id,name").eq("id", clientId), ownerId).maybeSingle();
     fail(clientResult.error);
     if (!clientResult.data) throw new Error("Escolha uma cliente cadastrada.");
     const amountCents = Number(payload.amountCents);
     const depositCents = Math.max(0, Number(payload.depositCents ?? 0));
     if (depositCents > amountCents) throw new Error("O sinal não pode ser maior que o valor do atendimento.");
-    const result = await supabase.from("appointments").insert({
+    const result = await supabase.from("appointments").insert({ ...owner,
       client_id: clientResult.data.id, client_name: clientResult.data.name, service: String(payload.service ?? "").trim(), service_date: payload.serviceDate,
       service_time: payload.serviceTime, status: "scheduled",
       amount_cents: amountCents, product_ids: productIds, product_cost_cents: productCostCents,
@@ -174,9 +183,9 @@ export async function studioRequest(url: string, init?: RequestInit) {
     const appointmentId = result.data?.id;
     if (!appointmentId) throw new Error("Não foi possível identificar o atendimento criado.");
     if (depositCents > 0) {
-      const paymentResult = await supabase.from("payments").insert({ appointment_id: appointmentId, amount_cents: depositCents, kind: "deposit", paid_at: payload.depositPaidAt });
+      const paymentResult = await supabase.from("payments").insert({ ...owner, appointment_id: appointmentId, amount_cents: depositCents, kind: "deposit", paid_at: payload.depositPaidAt });
       if (paymentResult.error) {
-        await supabase.from("appointments").delete().eq("id", appointmentId);
+        await forOwner(supabase.from("appointments").delete().eq("id", appointmentId), ownerId);
         fail(paymentResult.error);
       }
     }
@@ -190,7 +199,7 @@ export async function studioRequest(url: string, init?: RequestInit) {
       const status = String(payload.status ?? "") as AppointmentStatus;
       if (!Number.isInteger(appointmentId) || appointmentId <= 0) throw new Error("Atendimento inválido.");
       if (!allowedStatuses.includes(status)) throw new Error("Status de atendimento inválido.");
-      const result = await supabase.from("appointments").update({ status }).eq("id", appointmentId).select("id,status").single();
+      const result = await forOwner(supabase.from("appointments").update({ status }).eq("id", appointmentId), ownerId).select("id,status").single();
       fail(result.error);
       if (result.data?.id !== appointmentId || result.data.status !== status) throw new Error("Não foi possível confirmar a atualização deste atendimento.");
       return { ok: true };
@@ -204,8 +213,8 @@ export async function studioRequest(url: string, init?: RequestInit) {
     if (!Number.isInteger(amountCents) || amountCents <= 0) throw new Error("Informe um valor válido para o atendimento.");
     if (!service || !serviceTime) throw new Error("Informe os serviços e o horário do atendimento.");
     const [clientResult, paymentsResult] = await Promise.all([
-      supabase.from("clients").select("id,name").eq("id", clientId).maybeSingle(),
-      supabase.from("payments").select("amount_cents").eq("appointment_id", appointmentId),
+      forOwner(supabase.from("clients").select("id,name").eq("id", clientId), ownerId).maybeSingle(),
+      forOwner(supabase.from("payments").select("amount_cents").eq("appointment_id", appointmentId), ownerId),
     ]);
     fail(clientResult.error); fail(paymentsResult.error);
     if (!clientResult.data) throw new Error("Escolha uma cliente cadastrada.");
@@ -222,11 +231,11 @@ export async function studioRequest(url: string, init?: RequestInit) {
       payment_fee_cents: Math.max(0, Number(payload.paymentFeeCents ?? 0)),
     };
     if (payload.productsChanged === true) {
-      const { productIds, productCostCents } = await productSelection(payload.productIds);
+      const { productIds, productCostCents } = await productSelection(payload.productIds, ownerId);
       update.product_ids = productIds;
       update.product_cost_cents = productCostCents;
     }
-    const result = await supabase.from("appointments").update(update).eq("id", appointmentId);
+    const result = await forOwner(supabase.from("appointments").update(update).eq("id", appointmentId), ownerId);
     fail(result.error); return { ok: true };
   }
 
@@ -238,14 +247,14 @@ export async function studioRequest(url: string, init?: RequestInit) {
     if (!Number.isInteger(amountCents) || amountCents <= 0) throw new Error("Informe um valor de pagamento válido.");
     if (!allowedKinds.includes(kind)) throw new Error("Tipo de pagamento inválido.");
     const [appointmentResult, paymentsResult] = await Promise.all([
-      supabase.from("appointments").select("amount_cents").eq("id", appointmentId).maybeSingle(),
-      supabase.from("payments").select("amount_cents").eq("appointment_id", appointmentId),
+      forOwner(supabase.from("appointments").select("amount_cents").eq("id", appointmentId), ownerId).maybeSingle(),
+      forOwner(supabase.from("payments").select("amount_cents").eq("appointment_id", appointmentId), ownerId),
     ]);
     fail(appointmentResult.error); fail(paymentsResult.error);
     if (!appointmentResult.data) throw new Error("Atendimento não encontrado.");
     const paidCents = (paymentsResult.data ?? []).reduce((sum, payment) => sum + payment.amount_cents, 0);
     if (amountCents > appointmentResult.data.amount_cents - paidCents) throw new Error("O pagamento não pode ser maior que o valor pendente.");
-    const result = await supabase.from("payments").insert({ appointment_id: appointmentId, amount_cents: amountCents, kind, paid_at: payload.paidAt, note: String(payload.note ?? "").trim() || null });
+    const result = await supabase.from("payments").insert({ ...owner, appointment_id: appointmentId, amount_cents: amountCents, kind, paid_at: payload.paidAt, note: String(payload.note ?? "").trim() || null });
     fail(result.error); return { ok: true };
   }
 
@@ -256,28 +265,28 @@ export async function studioRequest(url: string, init?: RequestInit) {
     const kind = String(payload.kind ?? "") as PaymentKind;
     if (!Number.isInteger(paymentId) || !Number.isInteger(amountCents) || amountCents <= 0) throw new Error("Informe um pagamento válido.");
     if (!allowedKinds.includes(kind)) throw new Error("Tipo de pagamento inválido.");
-    const paymentResult = await supabase.from("payments").select("id,appointment_id").eq("id", paymentId).maybeSingle();
+    const paymentResult = await forOwner(supabase.from("payments").select("id,appointment_id").eq("id", paymentId), ownerId).maybeSingle();
     fail(paymentResult.error);
     if (!paymentResult.data) throw new Error("Pagamento não encontrado.");
     const [appointmentResult, paymentsResult] = await Promise.all([
-      supabase.from("appointments").select("amount_cents").eq("id", paymentResult.data.appointment_id).maybeSingle(),
-      supabase.from("payments").select("id,amount_cents").eq("appointment_id", paymentResult.data.appointment_id).neq("id", paymentId),
+      forOwner(supabase.from("appointments").select("amount_cents").eq("id", paymentResult.data.appointment_id), ownerId).maybeSingle(),
+      forOwner(supabase.from("payments").select("id,amount_cents").eq("appointment_id", paymentResult.data.appointment_id).neq("id", paymentId), ownerId),
     ]);
     fail(appointmentResult.error); fail(paymentsResult.error);
     if (!appointmentResult.data) throw new Error("Atendimento não encontrado.");
     const otherPaymentsCents = (paymentsResult.data ?? []).reduce((sum, payment) => sum + payment.amount_cents, 0);
     if (amountCents > appointmentResult.data.amount_cents - otherPaymentsCents) throw new Error("O pagamento não pode ser maior que o valor pendente.");
-    const result = await supabase.from("payments").update({
+    const result = await forOwner(supabase.from("payments").update({
       amount_cents: amountCents,
       kind,
       paid_at: payload.paidAt,
       note: String(payload.note ?? "").trim() || null,
-    }).eq("id", paymentId);
+    }).eq("id", paymentId), ownerId);
     fail(result.error); return { ok: true };
   }
 
   if (method === "POST" && path.pathname.endsWith("/clients")) {
-    const result = await supabase.from("clients").insert({
+    const result = await supabase.from("clients").insert({ ...owner,
       name: String(payload.name ?? "").trim(),
       phone: String(payload.phone ?? "").trim() || null,
       notes: String(payload.notes ?? "").trim() || null,
@@ -287,29 +296,29 @@ export async function studioRequest(url: string, init?: RequestInit) {
 
   if (method === "PUT" && path.pathname.endsWith("/clients")) {
     const id = Number(payload.id);
-    const result = await supabase.from("clients").update({
+    const result = await forOwner(supabase.from("clients").update({
       name: String(payload.name ?? "").trim(),
       phone: String(payload.phone ?? "").trim() || null,
       notes: String(payload.notes ?? "").trim() || null,
       updated_at: new Date().toISOString(),
-    }).eq("id", id);
+    }).eq("id", id), ownerId);
     fail(result.error); return { ok: true };
   }
 
   if (method === "POST" && path.pathname.endsWith("/expenses")) {
-    const result = await supabase.from("expenses").insert({ description: String(payload.description ?? "").trim(), category: payload.category, expense_date: payload.expenseDate, amount_cents: payload.amountCents });
+    const result = await supabase.from("expenses").insert({ ...owner, description: String(payload.description ?? "").trim(), category: payload.category, expense_date: payload.expenseDate, amount_cents: payload.amountCents });
     fail(result.error); return { ok: true };
   }
 
   if (method === "POST" && path.pathname.endsWith("/products")) {
-    const result = await supabase.from("products").insert(productPayload(payload));
+    const result = await supabase.from("products").insert({ ...owner, ...productPayload(payload) });
     fail(result.error); return { ok: true };
   }
 
   if (method === "PUT" && path.pathname.endsWith("/products")) {
     const productId = Number(payload.id);
     if (!Number.isInteger(productId) || productId <= 0) throw new Error("Produto inválido.");
-    const result = await supabase.from("products").update(productPayload(payload)).eq("id", productId).select("id").single();
+    const result = await forOwner(supabase.from("products").update(productPayload(payload)).eq("id", productId), ownerId).select("id").single();
     fail(result.error);
     if (result.data?.id !== productId) throw new Error("Não foi possível confirmar a alteração do produto.");
     return { ok: true };
@@ -318,7 +327,7 @@ export async function studioRequest(url: string, init?: RequestInit) {
   if (method === "PUT" && path.pathname.endsWith("/settings")) {
     const { data: userData, error: userError } = await supabase.auth.getUser(); fail(userError);
     if (!userData.user) throw new Error("Entre novamente para salvar as preferências.");
-    const result = await supabase.from("studio_settings").upsert({ user_id: userData.user.id, monthly_goal_cents: payload.monthlyGoalCents, reserve_percent: payload.reservePercent }, { onConflict: "user_id" });
+    const result = await supabase.from("studio_settings").upsert({ user_id: ownerId ?? userData.user.id, monthly_goal_cents: payload.monthlyGoalCents, reserve_percent: payload.reservePercent }, { onConflict: "user_id" });
     fail(result.error); return { ok: true };
   }
 
@@ -326,7 +335,7 @@ export async function studioRequest(url: string, init?: RequestInit) {
     const table = path.pathname.split("/").pop();
     if (!table || !["appointments", "clients", "expenses", "products", "payments"].includes(table)) throw new Error("Registro inválido.");
     const id = Number(path.searchParams.get("id"));
-    const result = await supabase.from(table).delete().eq("id", id);
+    const result = await forOwner(supabase.from(table).delete().eq("id", id), ownerId);
     fail(result.error); return { ok: true };
   }
 

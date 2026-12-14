@@ -6,6 +6,7 @@ import { displayLoginName, loginAddress } from "@/lib/studio-login";
 import { supabase, supabaseConfigured } from "@/lib/supabase";
 
 const StudioDashboard = lazy(() => import("@/features/studio/studio-dashboard").then((module) => ({ default: module.StudioDashboard })));
+const StudioAdmin = lazy(() => import("@/features/studio/studio-admin").then((module) => ({ default: module.StudioAdmin })));
 const isTestEnvironment = import.meta.env.VITE_APP_ENV === "test";
 
 export default function App() {
@@ -31,11 +32,17 @@ export default function App() {
   if (!session) return <Login />;
   if (recoveringPassword) return <RecoveryPassword onDone={() => setRecoveringPassword(false)} />;
 
+  if (session.user.app_metadata.studio_role === "admin") {
+    return <Suspense fallback={<div className="auth-shell"><Loader2 className="auth-spinner" aria-label="Carregando painel administrativo" /></div>}>
+      <StudioAdmin onSignOut={() => void supabase.auth.signOut()} />
+    </Suspense>;
+  }
+
   return <Suspense fallback={<div className="auth-shell"><Loader2 className="auth-spinner" aria-label="Carregando painel" /></div>}><StudioDashboard userEmail={displayLoginName(session.user.email)} onSignOut={() => void supabase.auth.signOut()} testEnvironment={isTestEnvironment} /></Suspense>;
 }
 
 function Login() {
-  const [mode, setMode] = useState<"login" | "signup" | "forgot">("login");
+  const [mode, setMode] = useState<"login" | "forgot">("login");
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
@@ -55,11 +62,8 @@ function Login() {
       setSaving(false);
       return;
     }
-    const result = mode === "login"
-      ? await supabase.auth.signInWithPassword({ email, password })
-      : await supabase.auth.signUp({ email, password, options: { emailRedirectTo: `${window.location.origin}${window.location.pathname}` } });
-    if (result.error) setError(mode === "login" ? "Usuário, e-mail ou senha incorretos." : result.error.message);
-    else if (mode === "signup" && !result.data.session) setMessage("Conta criada. Confirme o e-mail para entrar.");
+    const { error: signInError } = await supabase.auth.signInWithPassword({ email, password });
+    if (signInError) setError("Usuário, e-mail ou senha incorretos.");
     setSaving(false);
   };
 
@@ -70,16 +74,17 @@ function Login() {
     </div>
     <div className="auth-panel">
       {isTestEnvironment ? <span className="test-badge">V2 · Ambiente de testes</span> : null}
-      <div className="auth-heading"><span><LockKeyhole /> Acesso protegido</span><h1>{mode === "login" ? "Entrar no studio" : mode === "signup" ? "Criar primeiro acesso" : "Recuperar acesso"}</h1><p>{mode === "forgot" ? "Informe o e-mail da conta para receber o link de recuperação." : "Use a mesma conta no celular e no computador."}</p></div>
+      <div className="auth-heading"><span><LockKeyhole /> Acesso protegido</span><h1>{mode === "login" ? "Entrar no studio" : "Recuperar acesso"}</h1><p>{mode === "forgot" ? "Informe o e-mail da conta para receber o link de recuperação." : "Use a mesma conta no celular e no computador."}</p></div>
       <form className="auth-form" onSubmit={submit}>
         <label htmlFor="auth-email">{mode === "login" ? "Usuário ou e-mail" : "E-mail"}</label><input id="auth-email" name="email" type={mode === "login" ? "text" : "email"} autoComplete={mode === "login" ? "username" : "email"} autoCapitalize="none" spellCheck={false} required placeholder={mode === "login" ? "Usuário ou e-mail" : "studio@email.com"} />
-        {mode !== "forgot" ? <><label htmlFor="auth-password">Senha</label><input id="auth-password" name="password" type="password" autoComplete={mode === "login" ? "current-password" : "new-password"} minLength={mode === "signup" ? 12 : 6} required placeholder={mode === "signup" ? "Mínimo de 12 caracteres" : "Digite sua senha"} /></> : null}
+        {mode !== "forgot" ? <><label htmlFor="auth-password">Senha</label><input id="auth-password" name="password" type="password" autoComplete="current-password" minLength={6} required placeholder="Digite sua senha" /></> : null}
         {error ? <p className="auth-error" role="alert">{error}</p> : null}{message ? <p className="auth-success" role="status">{message}</p> : null}
-        <button className="auth-submit" type="submit" disabled={saving}>{saving ? <Loader2 className="animate-spin" /> : <Sparkles />}{mode === "login" ? "Entrar" : mode === "signup" ? "Criar conta" : "Enviar link de recuperação"}</button>
+        <button className="auth-submit" type="submit" disabled={saving}>{saving ? <Loader2 className="animate-spin" /> : <Sparkles />}{mode === "login" ? "Entrar" : "Enviar link de recuperação"}</button>
       </form>
       <div className="auth-secondary-actions">
-        {mode === "login" ? <button className="auth-switch" type="button" onClick={() => { setMode("forgot"); setError(""); setMessage(""); }}>Esqueci minha senha</button> : null}
-        <button className="auth-switch" type="button" onClick={() => { setMode(mode === "login" ? "signup" : "login"); setError(""); setMessage(""); }}>{mode === "login" ? "Ainda não tem acesso? Criar conta" : mode === "signup" ? "Já tem uma conta? Entrar" : "Voltar para entrar"}</button>
+        <button className="auth-switch" type="button" onClick={() => { setMode(mode === "login" ? "forgot" : "login"); setError(""); setMessage(""); }}>
+          {mode === "login" ? "Esqueci minha senha" : "Voltar para entrar"}
+        </button>
       </div>
     </div>
   </section></main>;
