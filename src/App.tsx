@@ -2,6 +2,7 @@ import { FormEvent, lazy, Suspense, useEffect, useState } from "react";
 import type { Session } from "@supabase/supabase-js";
 import { Loader2, LockKeyhole, Sparkles } from "lucide-react";
 import { StudioBrand } from "@/components/studio-brand";
+import { displayLoginName, loginAddress } from "@/lib/studio-login";
 import { supabase, supabaseConfigured } from "@/lib/supabase";
 
 const StudioDashboard = lazy(() => import("@/features/studio/studio-dashboard").then((module) => ({ default: module.StudioDashboard })));
@@ -30,7 +31,7 @@ export default function App() {
   if (!session) return <Login />;
   if (recoveringPassword) return <RecoveryPassword onDone={() => setRecoveringPassword(false)} />;
 
-  return <Suspense fallback={<div className="auth-shell"><Loader2 className="auth-spinner" aria-label="Carregando painel" /></div>}><StudioDashboard userEmail={session.user.email ?? "Conta do studio"} onSignOut={() => void supabase.auth.signOut()} testEnvironment={isTestEnvironment} /></Suspense>;
+  return <Suspense fallback={<div className="auth-shell"><Loader2 className="auth-spinner" aria-label="Carregando painel" /></div>}><StudioDashboard userEmail={displayLoginName(session.user.email)} onSignOut={() => void supabase.auth.signOut()} testEnvironment={isTestEnvironment} /></Suspense>;
 }
 
 function Login() {
@@ -42,7 +43,9 @@ function Login() {
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
-    const email = String(form.get("email") ?? "").trim();
+    const identifier = String(form.get("email") ?? "").trim();
+    const email = mode === "login" ? loginAddress(identifier) : identifier;
+    if (!email) { setMessage(""); setError("Informe um usuário ou e-mail válido."); return; }
     const password = String(form.get("password") ?? "");
     setSaving(true); setError(""); setMessage("");
     if (mode === "forgot") {
@@ -55,7 +58,7 @@ function Login() {
     const result = mode === "login"
       ? await supabase.auth.signInWithPassword({ email, password })
       : await supabase.auth.signUp({ email, password, options: { emailRedirectTo: `${window.location.origin}${window.location.pathname}` } });
-    if (result.error) setError(mode === "login" ? "E-mail ou senha incorretos." : result.error.message);
+    if (result.error) setError(mode === "login" ? "Usuário, e-mail ou senha incorretos." : result.error.message);
     else if (mode === "signup" && !result.data.session) setMessage("Conta criada. Confirme o e-mail para entrar.");
     setSaving(false);
   };
@@ -69,7 +72,7 @@ function Login() {
       {isTestEnvironment ? <span className="test-badge">V2 · Ambiente de testes</span> : null}
       <div className="auth-heading"><span><LockKeyhole /> Acesso protegido</span><h1>{mode === "login" ? "Entrar no studio" : mode === "signup" ? "Criar primeiro acesso" : "Recuperar acesso"}</h1><p>{mode === "forgot" ? "Informe o e-mail da conta para receber o link de recuperação." : "Use a mesma conta no celular e no computador."}</p></div>
       <form className="auth-form" onSubmit={submit}>
-        <label htmlFor="auth-email">E-mail</label><input id="auth-email" name="email" type="email" autoComplete="email" required placeholder="studio@email.com" />
+        <label htmlFor="auth-email">{mode === "login" ? "Usuário ou e-mail" : "E-mail"}</label><input id="auth-email" name="email" type={mode === "login" ? "text" : "email"} autoComplete={mode === "login" ? "username" : "email"} autoCapitalize="none" spellCheck={false} required placeholder={mode === "login" ? "Usuário ou e-mail" : "studio@email.com"} />
         {mode !== "forgot" ? <><label htmlFor="auth-password">Senha</label><input id="auth-password" name="password" type="password" autoComplete={mode === "login" ? "current-password" : "new-password"} minLength={mode === "signup" ? 12 : 6} required placeholder={mode === "signup" ? "Mínimo de 12 caracteres" : "Digite sua senha"} /></> : null}
         {error ? <p className="auth-error" role="alert">{error}</p> : null}{message ? <p className="auth-success" role="status">{message}</p> : null}
         <button className="auth-submit" type="submit" disabled={saving}>{saving ? <Loader2 className="animate-spin" /> : <Sparkles />}{mode === "login" ? "Entrar" : mode === "signup" ? "Criar conta" : "Enviar link de recuperação"}</button>
