@@ -30,6 +30,7 @@ import { Toaster } from "@/components/ui/sonner";
 import { getStudioData, importStudioBackup, studioRequest, type StudioBackup } from "@/lib/studio-api";
 import { supabase } from "@/lib/supabase";
 import { readBackupFile } from "@/lib/studio-backup";
+import { PURCHASE_CATEGORIES, receivedInMonth, summarizeCosts } from "@/lib/studio-finances";
 import { StudioBrand } from "@/components/studio-brand";
 
 type Product = { id: number; name: string; purchasePriceCents: number; totalAmount: number; unit: string; usePerService: number; costPerUseCents: number };
@@ -46,7 +47,14 @@ type DeleteTarget = { type: "appointments" | "clients" | "expenses" | "products"
 const brl = new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" });
 const monthName = new Intl.DateTimeFormat("pt-BR", { month: "long", year: "numeric" });
 const fullDate = new Intl.DateTimeFormat("pt-BR", { day: "2-digit", month: "short" });
-const SERVICES = ["Maquiagem express", "Maquiagem social", "Penteado simples"] as const;
+const SERVICES = ["Maquiagem express", "Maquiagem social", "Penteado simples", "Unha", "Massagem", "Depilação"] as const;
+
+function orderedServices(appointments: Appointment[], currentService?: string) {
+  const catalog = new Set<string>(SERVICES);
+  const historical = currentService?.split(" + ").filter(Boolean) ?? [];
+  const recent = appointments.flatMap(({ service }) => service.split(" + ")).filter((service) => catalog.has(service));
+  return [...new Set([...historical, ...recent, ...catalog])];
+}
 const APPOINTMENT_STATUS: Record<AppointmentStatus, string> = { scheduled: "Agendado", confirmed: "Confirmado", completed: "Concluído", cancelled: "Cancelado" };
 const PAYMENT_KIND: Record<PaymentKind, string> = { deposit: "Sinal", partial: "Pagamento parcial", final: "Pagamento final", full: "Pagamento integral" };
 const BACKUP_MARKER = "STUDIO_EM_DIA_BACKUP";
@@ -223,8 +231,7 @@ async function downloadBackup(data: StudioData) {
     const revenue = activeAppointments.reduce((sum, item) => sum + item.amountCents, 0) / 100;
     const received = data.appointments.reduce((sum, item) => sum + item.paidCents, 0) / 100;
     const pending = activeAppointments.reduce((sum, item) => sum + item.pendingCents, 0) / 100;
-    const serviceCosts = activeAppointments.reduce((sum, item) => sum + item.totalCostCents, 0) / 100;
-    const expenses = data.expenses.reduce((sum, item) => sum + item.amountCents, 0) / 100;
+    const costs = summarizeCosts(data.appointments, data.expenses);
 
     const summary = addDataSheet("Resumo", "Visão geral de todos os registros incluídos neste backup.", ["Indicador", "Valor"], [
       ["Data do backup", excelDate(todayInput())],
@@ -233,16 +240,17 @@ async function downloadBackup(data: StudioData) {
       ["Receita prevista", revenue],
       ["Valor recebido", received],
       ["Valor pendente", pending],
-      ["Custos dos atendimentos", serviceCosts],
-      ["Gastos registrados", expenses],
-      ["Lucro estimado", revenue - serviceCosts - expenses],
+      ["Produtos usados em atendimentos", costs.productConsumption / 100],
+      ["Compras para o estúdio", costs.purchases / 100],
+      ["Outros custos e despesas", costs.otherCosts / 100],
+      ["Lucro operacional estimado", revenue - costs.operatingCosts / 100],
       ["Meta mensal", data.settings.monthlyGoalCents / 100],
       ["Percentual de reserva", data.settings.reservePercent / 100],
     ], [30, 22]);
     summary.getCell("B5").numFmt = "dd/mm/yyyy";
-    for (let rowNumber = 8; rowNumber <= 14; rowNumber += 1) summary.getCell(rowNumber, 2).numFmt = currencyFormat;
-    summary.getCell("B15").numFmt = "0%";
-    for (let rowNumber = 5; rowNumber <= 15; rowNumber += 1) {
+    for (let rowNumber = 8; rowNumber <= 15; rowNumber += 1) summary.getCell(rowNumber, 2).numFmt = currencyFormat;
+    summary.getCell("B16").numFmt = "0%";
+    for (let rowNumber = 5; rowNumber <= 16; rowNumber += 1) {
       if (rowNumber % 2 === 0) summary.getRow(rowNumber).eachCell((cell) => { cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: brandLight } }; });
     }
 
@@ -334,14 +342,13 @@ export function StudioDashboard({ userEmail, onSignOut, testEnvironment = false 
   const totals = useMemo(() => {
     const activeAppointments = monthAppointments.filter((item) => item.status !== "cancelled");
     const revenue = activeAppointments.reduce((sum, item) => sum + item.amountCents, 0);
-    const received = monthAppointments.reduce((sum, item) => sum + item.paidCents, 0);
+    const received = receivedInMonth(data?.appointments ?? [], selectedMonth);
     const pending = activeAppointments.reduce((sum, item) => sum + item.pendingCents, 0);
-    const serviceCosts = activeAppointments.reduce((sum, item) => sum + item.totalCostCents, 0);
-    const expenses = monthExpenses.reduce((sum, item) => sum + item.amountCents, 0);
-    const profit = revenue - serviceCosts - expenses;
+    const costs = summarizeCosts(monthAppointments, monthExpenses);
+    const profit = revenue - costs.operatingCosts;
     const reserve = Math.max(0, Math.round(received * ((data?.settings.reservePercent ?? 10) / 100)));
-    return { revenue, received, pending, serviceCosts, expenses, profit, reserve, available: received - serviceCosts - expenses - reserve };
-  }, [monthAppointments, monthExpenses, data?.settings.reservePercent]);
+    return { ...costs, revenue, received, pending, profit, reserve, available: received - costs.cashOutflows - reserve };
+  }, [monthAppointments, monthExpenses, data, selectedMonth]);
   const selectedMonthDate = useMemo(() => { const [year, month] = selectedMonth.split("-").map(Number); return new Date(year, month - 1, 1); }, [selectedMonth]);
   const moveMonth = (difference: number) => { const next = new Date(selectedMonthDate); next.setMonth(next.getMonth() + difference); setSelectedMonth(monthKey(next)); };
   const goal = data?.settings.monthlyGoalCents ?? 500000;
@@ -357,7 +364,7 @@ export function StudioDashboard({ userEmail, onSignOut, testEnvironment = false 
     const expensesRows = monthExpenses.map((item) => `<tr><td>${escapeHtml(new Intl.DateTimeFormat("pt-BR").format(parseDate(item.expenseDate)))}</td><td>${escapeHtml(item.description)}</td><td>${escapeHtml(item.category)}</td><td>${escapeHtml(money(item.amountCents))}</td></tr>`).join("");
     reportWindow.document.write(`<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Relatório - ${escapeHtml(reportMonth)}</title><style>
       :root{font-family:Arial,sans-serif;color:#302c32}*{box-sizing:border-box}body{max-width:1120px;margin:0 auto;padding:32px;background:#fff}.actions{display:flex;justify-content:flex-end;margin-bottom:20px}.actions button{border:0;border-radius:10px;padding:11px 16px;color:#fff;background:#8f2752;font-weight:700;cursor:pointer}header{display:flex;align-items:flex-end;justify-content:space-between;border-bottom:3px solid #8f2752;padding-bottom:14px}h1{margin:0;color:#8f2752;font-size:25px}header p{margin:5px 0 0;color:#6f6870;text-transform:capitalize}.generated{font-size:12px;color:#777079}.summary{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:22px 0}.card{border:1px solid #e4dde1;border-radius:12px;padding:13px;background:#faf8f9}.card span{display:block;color:#777079;font-size:11px}.card strong{display:block;margin-top:5px;font-size:17px}.section{margin-top:26px}h2{margin:0 0 10px;font-size:16px}table{width:100%;border-collapse:collapse;font-size:11px}th{padding:9px 7px;text-align:left;color:#fff;background:#8f2752}td{border-bottom:1px solid #e8e3e6;padding:8px 7px;vertical-align:top}th:nth-last-child(-n+3),td:nth-last-child(-n+3){text-align:right}.expenses th:last-child,.expenses td:last-child{text-align:right}.status{font-weight:700}.status-confirmed{color:#326ca7}.status-completed{color:#287b5a}.status-cancelled{color:#a3303b}.empty{border:1px solid #e4dde1;border-radius:10px;padding:14px;color:#777079;font-size:12px}.note{margin-top:22px;color:#777079;font-size:10px}@media(max-width:700px){body{padding:18px}.summary{grid-template-columns:repeat(2,1fr)}header{align-items:flex-start;flex-direction:column;gap:8px}.table-wrap{overflow-x:auto}table{min-width:850px}}@media print{@page{size:A4 landscape;margin:10mm}body{max-width:none;padding:0}.actions{display:none}.summary{break-inside:avoid}.section{break-inside:auto}thead{display:table-header-group}tr{break-inside:avoid}.note{margin-top:14px}}
-    </style></head><body><div class="actions"><button type="button" onclick="window.print()">Imprimir ou salvar em PDF</button></div><header><div><h1>Studio em Dia</h1><p>Relatório mensal · ${escapeHtml(reportMonth)}</p></div><span class="generated">Gerado em ${escapeHtml(new Intl.DateTimeFormat("pt-BR", { dateStyle: "short", timeStyle: "short" }).format(new Date()))}</span></header><section class="summary"><div class="card"><span>Recebido</span><strong>${escapeHtml(money(totals.received))}</strong></div><div class="card"><span>A receber</span><strong>${escapeHtml(money(totals.pending))}</strong></div><div class="card"><span>Receita prevista</span><strong>${escapeHtml(money(totals.revenue))}</strong></div><div class="card"><span>Lucro previsto</span><strong>${escapeHtml(money(totals.profit))}</strong></div><div class="card"><span>Custos e gastos</span><strong>${escapeHtml(money(totals.serviceCosts + totals.expenses))}</strong></div><div class="card"><span>Reserva</span><strong>${escapeHtml(money(totals.reserve))}</strong></div><div class="card"><span>Saldo disponível</span><strong>${escapeHtml(money(totals.available))}</strong></div><div class="card"><span>Atendimentos</span><strong>${monthAppointments.length}</strong></div></section><section class="section"><h2>Atendimentos</h2>${appointmentsRows ? `<div class="table-wrap"><table><thead><tr><th>Data</th><th>Horário</th><th>Cliente</th><th>Serviços</th><th>Status</th><th>Valor</th><th>Recebido</th><th>Pendente</th></tr></thead><tbody>${appointmentsRows}</tbody></table></div>` : '<p class="empty">Nenhum atendimento registrado neste mês.</p>'}</section><section class="section"><h2>Gastos</h2>${expensesRows ? `<div class="table-wrap"><table class="expenses"><thead><tr><th>Data</th><th>Descrição</th><th>Categoria</th><th>Valor</th></tr></thead><tbody>${expensesRows}</tbody></table></div>` : '<p class="empty">Nenhum gasto registrado neste mês.</p>'}</section><p class="note">Atendimentos cancelados aparecem na lista, mas não entram na receita prevista, nos custos ou no lucro.</p></body></html>`);
+    </style></head><body><div class="actions"><button type="button" onclick="window.print()">Imprimir ou salvar em PDF</button></div><header><div><h1>Studio em Dia</h1><p>Relatório mensal · ${escapeHtml(reportMonth)}</p></div><span class="generated">Gerado em ${escapeHtml(new Intl.DateTimeFormat("pt-BR", { dateStyle: "short", timeStyle: "short" }).format(new Date()))}</span></header><section class="summary"><div class="card"><span>Recebido</span><strong>${escapeHtml(money(totals.received))}</strong></div><div class="card"><span>A receber</span><strong>${escapeHtml(money(totals.pending))}</strong></div><div class="card"><span>Receita prevista</span><strong>${escapeHtml(money(totals.revenue))}</strong></div><div class="card"><span>Lucro operacional previsto</span><strong>${escapeHtml(money(totals.profit))}</strong></div><div class="card"><span>Produtos usados</span><strong>${escapeHtml(money(totals.productConsumption))}</strong></div><div class="card"><span>Compras para o estúdio</span><strong>${escapeHtml(money(totals.purchases))}</strong></div><div class="card"><span>Outros custos e despesas</span><strong>${escapeHtml(money(totals.otherCosts))}</strong></div><div class="card"><span>Reserva</span><strong>${escapeHtml(money(totals.reserve))}</strong></div><div class="card"><span>Saldo disponível</span><strong>${escapeHtml(money(totals.available))}</strong></div><div class="card"><span>Atendimentos</span><strong>${monthAppointments.length}</strong></div></section><section class="section"><h2>Atendimentos</h2>${appointmentsRows ? `<div class="table-wrap"><table><thead><tr><th>Data</th><th>Horário</th><th>Cliente</th><th>Serviços</th><th>Status</th><th>Valor</th><th>Pago no atendimento</th><th>Pendente</th></tr></thead><tbody>${appointmentsRows}</tbody></table></div>` : '<p class="empty">Nenhum atendimento registrado neste mês.</p>'}</section><section class="section"><h2>Gastos</h2>${expensesRows ? `<div class="table-wrap"><table class="expenses"><thead><tr><th>Data</th><th>Descrição</th><th>Categoria</th><th>Valor</th></tr></thead><tbody>${expensesRows}</tbody></table></div>` : '<p class="empty">Nenhum gasto registrado neste mês.</p>'}</section><p class="note">O resumo conta os pagamentos pela data do recebimento. Na agenda, o valor pago é o total de cada atendimento. O lucro operacional inclui o consumo dos atendimentos ativos. Compras para o estúdio entram no saldo de caixa. Atendimentos cancelados ficam fora da receita prevista e dos custos dos atendimentos.</p></body></html>`);
     reportWindow.document.close();
     reportWindow.focus();
     window.setTimeout(() => reportWindow.print(), 350);
@@ -405,10 +412,12 @@ export function StudioDashboard({ userEmail, onSignOut, testEnvironment = false 
         : loading ? <LoadingView /> : <>
           <TabsContent value="inicio" className="page-content">
             <section className="summary-grid" aria-label="Resumo financeiro">
-              <article className="summary-card summary-card--hero"><div className="summary-icon"><CircleDollarSign /></div><p>Recebido</p><strong>{money(totals.received)}</strong><span>sinais e pagamentos registrados</span></article>
+              <article className="summary-card summary-card--hero"><div className="summary-icon"><CircleDollarSign /></div><p>Recebido</p><strong>{money(totals.received)}</strong><span>sinais e pagamentos pela data do recebimento</span></article>
               <article className="summary-card"><div className="summary-icon summary-icon--blue"><WalletCards /></div><p>A receber</p><strong>{money(totals.pending)}</strong><span>saldo pendente dos atendimentos ativos</span></article>
-              <article className="summary-card"><div className="summary-icon summary-icon--green"><ArrowUpRight /></div><p>Lucro previsto</p><strong>{money(totals.profit)}</strong><span>com base nos atendimentos ativos</span></article>
-              <article className="summary-card"><div className="summary-icon summary-icon--orange"><ArrowDownRight /></div><p>Gastos totais</p><strong>{money(totals.serviceCosts + totals.expenses)}</strong><span>produtos, taxas e despesas</span></article>
+              <article className="summary-card"><div className="summary-icon summary-icon--green"><ArrowUpRight /></div><p>Lucro operacional previsto</p><strong>{money(totals.profit)}</strong><span>receita prevista menos os custos da operação</span></article>
+              <article className="summary-card"><div className="summary-icon summary-icon--orange"><ArrowDownRight /></div><p>Produtos usados</p><strong>{money(totals.productConsumption)}</strong><span>consumo estimado nos atendimentos</span></article>
+              <article className="summary-card"><div className="summary-icon summary-icon--orange"><Box /></div><p>Compras para o estúdio</p><strong>{money(totals.purchases)}</strong><span>reposição de estoque e equipamentos</span></article>
+              <article className="summary-card"><div className="summary-icon summary-icon--orange"><ReceiptText /></div><p>Outros custos e despesas</p><strong>{money(totals.otherCosts)}</strong><span>taxas, despesas e custos extras</span></article>
             </section>
             <section className="dashboard-grid">
               <article className="panel goal-panel">
@@ -473,7 +482,7 @@ export function StudioDashboard({ userEmail, onSignOut, testEnvironment = false 
 
           <TabsContent value="gastos" className="page-content">
             <PageHeading title="Gastos" description="Registre compras, transporte, aluguel e outras despesas do studio." action="Adicionar gasto" onAction={() => setExpenseOpen(true)} />
-            <section className="mini-summary"><span>Total no mês</span><strong>{money(totals.expenses)}</strong></section>
+            <section className="mini-summary"><span>Gastos registrados no mês</span><strong>{money(totals.registeredExpenses)}</strong></section>
             <section className="panel list-panel">{monthExpenses.length ? <div className="data-list">{monthExpenses.map((item) => <article className="data-row data-row--expense" key={item.id}><div className="category-icon"><ReceiptText /></div><div className="data-primary"><strong>{item.description}</strong><span>{item.category} · {fullDate.format(parseDate(item.expenseDate))}</span></div><div className="data-metric"><span>Valor</span><strong>{money(item.amountCents)}</strong></div><button className="icon-button" type="button" aria-label={`Excluir gasto ${item.description}`} onClick={() => setDeleteTarget({ type: "expenses", id: item.id, name: item.description })}><Trash2 /></button></article>)}</div>
             : <EmptyState icon={<ReceiptText />} title="Nenhum gasto neste mês" text="Adicione as despesas para descobrir seu lucro real." action="Adicionar gasto" onAction={() => setExpenseOpen(true)} />}</section>
           </TabsContent>
@@ -486,7 +495,7 @@ export function StudioDashboard({ userEmail, onSignOut, testEnvironment = false 
         </>}
       </main>
 
-      <AppointmentDialog open={appointmentOpen} onOpenChange={(open) => { setAppointmentOpen(open); if (!open) setEditingAppointment(null); }} appointment={editingAppointment} clients={data?.clients ?? []} products={data?.products ?? []} onSaved={loadData} onAddClient={() => { setEditingClient(null); setClientOpen(true); }} />
+      <AppointmentDialog open={appointmentOpen} onOpenChange={(open) => { setAppointmentOpen(open); if (!open) setEditingAppointment(null); }} appointment={editingAppointment} services={orderedServices(data?.appointments ?? [], editingAppointment?.service)} clients={data?.clients ?? []} products={data?.products ?? []} onSaved={loadData} onAddClient={() => { setEditingClient(null); setClientOpen(true); }} />
       <PaymentDialog appointment={paymentAppointment} onOpenChange={(open) => { if (!open) setPaymentAppointment(null); }} onSaved={loadData} />
       <ClientDialog open={clientOpen} onOpenChange={setClientOpen} client={editingClient} onSaved={loadData} />
       <ExpenseDialog open={expenseOpen} onOpenChange={setExpenseOpen} onSaved={loadData} />
@@ -571,7 +580,7 @@ function ClientDialog({ open, onOpenChange, client, onSaved }: { open: boolean; 
   </form></DialogContent></Dialog>;
 }
 
-function AppointmentDialog({ open, onOpenChange, appointment, clients, products, onSaved, onAddClient }: { open: boolean; onOpenChange: (open: boolean) => void; appointment: Appointment | null; clients: Client[]; products: Product[]; onSaved: () => Promise<void>; onAddClient: () => void }) {
+function AppointmentDialog({ open, onOpenChange, appointment, services, clients, products, onSaved, onAddClient }: { open: boolean; onOpenChange: (open: boolean) => void; appointment: Appointment | null; services: string[]; clients: Client[]; products: Product[]; onSaved: () => Promise<void>; onAddClient: () => void }) {
   const [selected, setSelected] = useState<number[]>([]);
   const [productsChanged, setProductsChanged] = useState(false);
   const [selectedServices, setSelectedServices] = useState<string[]>([]);
@@ -621,14 +630,14 @@ function AppointmentDialog({ open, onOpenChange, appointment, clients, products,
   };
   return <Dialog open={open} onOpenChange={onOpenChange}><DialogContent className="form-dialog"><DialogHeader><DialogTitle>{appointment ? "Editar atendimento" : "Novo atendimento"}</DialogTitle><DialogDescription>{appointment ? "Altere cliente, serviços, data, horário ou valores quando precisar." : "Preencha o básico. Os cálculos são feitos automaticamente."}</DialogDescription></DialogHeader><form key={appointment?.id ?? "new"} onSubmit={submit} className="form-grid">
     <Field id="clientId" label="Cliente"><Select name="clientId" required disabled={!clients.length} defaultValue={appointment?.clientId ? String(appointment.clientId) : undefined}><SelectTrigger id="clientId" className="field-control"><SelectValue placeholder={clients.length ? "Selecione a cliente" : "Cadastre uma cliente primeiro"} /></SelectTrigger><SelectContent>{clients.map((client) => <SelectItem key={client.id} value={String(client.id)}>{client.name}</SelectItem>)}</SelectContent></Select>{!clients.length ? <button className="inline-create-button" type="button" onClick={() => { onOpenChange(false); onAddClient(); }}><UserPlus /> Cadastrar cliente agora</button> : null}</Field>
-    <div className="product-picker service-picker"><div className="product-picker-heading"><div><strong>Serviços</strong><span>Escolha um ou mais serviços</span></div></div>{SERVICES.map((service) => <label className="product-option service-option" key={service}><Checkbox checked={selectedServices.includes(service)} onCheckedChange={(checked) => setSelectedServices((current) => checked ? [...current, service] : current.filter((item) => item !== service))} /><span>{service}</span></label>)}</div>
+    <div className="product-picker service-picker"><div className="product-picker-heading"><div><strong>Serviços</strong><span>Escolha um ou mais serviços</span></div></div>{services.map((service) => <label className="product-option service-option" key={service}><Checkbox checked={selectedServices.includes(service)} onCheckedChange={(checked) => setSelectedServices((current) => checked ? [...current, service] : current.filter((item) => item !== service))} /><span>{service}</span></label>)}</div>
     <Field id="serviceDate" label="Data"><input className="field-control" id="serviceDate" name="serviceDate" type="date" defaultValue={appointment?.serviceDate ?? todayInput()} required /></Field>
     <Field id="serviceTime" label="Horário"><input className="field-control" id="serviceTime" name="serviceTime" type="time" defaultValue={appointment?.serviceTime ?? ""} required /></Field>
     <Field id="amount" label="Valor cobrado"><div className="money-input"><span>R$</span><input id="amount" name="amount" inputMode="decimal" placeholder="180,00" required defaultValue={appointment ? (appointment.amountCents / 100).toFixed(2).replace(".", ",") : ""} /></div></Field>
     {!appointment ? <Field id="deposit" label="Sinal recebido" hint="Deixe em branco se ainda não recebeu"><div className="money-input"><span>R$</span><input id="deposit" name="deposit" inputMode="decimal" placeholder="0,00" /></div></Field> : null}
     <Field id="extraCost" label="Outros custos" hint="Ex.: deslocamento ou cílios"><div className="money-input"><span>R$</span><input id="extraCost" name="extraCost" inputMode="decimal" placeholder="0,00" defaultValue={appointment ? (appointment.extraCostCents / 100).toFixed(2).replace(".", ",") : ""} /></div></Field>
     <Field id="paymentFee" label="Taxa de pagamento" hint="Taxa da maquininha, se houver"><div className="money-input"><span>R$</span><input id="paymentFee" name="paymentFee" inputMode="decimal" placeholder="0,00" defaultValue={appointment ? (appointment.paymentFeeCents / 100).toFixed(2).replace(".", ",") : ""} /></div></Field>
-    <div className="product-picker"><div className="product-picker-heading"><div><strong>Produtos usados</strong><span>Marque apenas o que foi realmente usado neste atendimento</span></div><strong>{money(displayedProductCost)}</strong></div>{legacyProductCost && !productsChanged ? <p className="legacy-product-warning">Este atendimento foi criado antes da lista de produtos existir. O custo antigo será preservado; para corrigi-lo, marque todos os produtos usados.</p> : null}{products.length ? products.map((product) => <label className="product-option" key={product.id}><Checkbox checked={selected.includes(product.id)} onCheckedChange={(checked) => { setProductsChanged(true); setSelected((current) => checked ? [...new Set([...current, product.id])] : current.filter((id) => id !== product.id)); }} /><span>{product.name}</span><strong>{money(product.costPerUseCents)}</strong></label>) : <p className="picker-empty">Nenhum produto cadastrado ainda. Você pode salvar o atendimento mesmo assim.</p>}</div>
+    <div className="product-picker"><div className="product-picker-heading"><div><strong>Produtos usados</strong><span>Marque os produtos usados. O custo usa a quantidade média cadastrada.</span></div><strong>{money(displayedProductCost)}</strong></div>{legacyProductCost && !productsChanged ? <p className="legacy-product-warning">Este atendimento foi criado antes da lista de produtos existir. O custo antigo será preservado; para corrigi-lo, marque todos os produtos usados.</p> : null}{products.length ? products.map((product) => <label className="product-option" key={product.id}><Checkbox checked={selected.includes(product.id)} onCheckedChange={(checked) => { setProductsChanged(true); setSelected((current) => checked ? [...new Set([...current, product.id])] : current.filter((id) => id !== product.id)); }} /><span>{product.name}<small className="product-usage">{product.usePerService.toLocaleString("pt-BR")} {product.unit} por atendimento</small></span><strong>{money(product.costPerUseCents)}</strong></label>) : <p className="picker-empty">Nenhum produto cadastrado ainda. Você pode salvar o atendimento mesmo assim.</p>}</div>
     <DialogFooter className="form-footer"><Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>Cancelar</Button><Button type="submit" disabled={saving}>{saving ? <Loader2 className="animate-spin" /> : appointment ? <Pencil /> : <Banknote />} {appointment ? "Salvar alterações" : "Salvar atendimento"}</Button></DialogFooter>
   </form></DialogContent></Dialog>;
 }
@@ -636,9 +645,9 @@ function AppointmentDialog({ open, onOpenChange, appointment, clients, products,
 function ExpenseDialog({ open, onOpenChange, onSaved }: { open: boolean; onOpenChange: (open: boolean) => void; onSaved: () => Promise<void> }) {
   const [saving, setSaving] = useState(false);
   const submit = async (event: FormEvent<HTMLFormElement>) => { event.preventDefault(); const formElement = event.currentTarget; const form = new FormData(formElement); setSaving(true); try { await requestJson("/api/expenses", { method: "POST", body: JSON.stringify({ description: form.get("description"), category: form.get("category"), expenseDate: form.get("expenseDate"), amountCents: cents(String(form.get("expenseAmount") ?? "")) }) }); toast.success("Gasto adicionado."); formElement.reset(); onOpenChange(false); await onSaved(); } catch (error) { toast.error(error instanceof Error ? error.message : "Não foi possível salvar."); } finally { setSaving(false); } };
-  return <Dialog open={open} onOpenChange={onOpenChange}><DialogContent className="form-dialog form-dialog--small"><DialogHeader><DialogTitle>Adicionar gasto</DialogTitle><DialogDescription>Esse valor será descontado do lucro do mês.</DialogDescription></DialogHeader><form onSubmit={submit} className="form-grid">
+  return <Dialog open={open} onOpenChange={onOpenChange}><DialogContent className="form-dialog form-dialog--small"><DialogHeader><DialogTitle>Adicionar gasto</DialogTitle><DialogDescription>Compras de estoque e equipamentos entram nas saídas de caixa. Registre o uso de produtos no atendimento.</DialogDescription></DialogHeader><form onSubmit={submit} className="form-grid">
     <Field id="description" label="Descrição"><input className="field-control" id="description" name="description" required placeholder="Ex.: Reposição de algodão" /></Field>
-    <Field id="category" label="Categoria"><Select name="category" required><SelectTrigger id="category" className="field-control"><SelectValue placeholder="Escolha uma categoria" /></SelectTrigger><SelectContent><SelectItem value="Produtos e materiais">Produtos e materiais</SelectItem><SelectItem value="Transporte">Transporte</SelectItem><SelectItem value="Aluguel e contas">Aluguel e contas</SelectItem><SelectItem value="Divulgação">Divulgação</SelectItem><SelectItem value="Outros">Outros</SelectItem></SelectContent></Select></Field>
+    <Field id="category" label="Categoria"><Select name="category" required><SelectTrigger id="category" className="field-control"><SelectValue placeholder="Escolha uma categoria" /></SelectTrigger><SelectContent>{PURCHASE_CATEGORIES.map((category) => <SelectItem key={category} value={category}>{category}</SelectItem>)}<SelectItem value="Transporte">Transporte</SelectItem><SelectItem value="Aluguel e contas">Aluguel e contas</SelectItem><SelectItem value="Divulgação">Divulgação</SelectItem><SelectItem value="Outros">Outros</SelectItem></SelectContent></Select></Field>
     <Field id="expenseDate" label="Data"><input className="field-control" id="expenseDate" name="expenseDate" type="date" defaultValue={todayInput()} required /></Field>
     <Field id="expenseAmount" label="Valor"><div className="money-input"><span>R$</span><input id="expenseAmount" name="expenseAmount" inputMode="decimal" placeholder="80,00" required /></div></Field>
     <DialogFooter className="form-footer"><Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>Cancelar</Button><Button type="submit" disabled={saving}>{saving ? <Loader2 className="animate-spin" /> : <ReceiptText />} Salvar gasto</Button></DialogFooter>

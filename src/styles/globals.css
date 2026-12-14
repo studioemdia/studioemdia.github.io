@@ -135,7 +135,7 @@ button { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
 .report-action:hover { background: #f9edf2 !important; }
 .page-content { display: flex; flex-direction: column; gap: 22px; padding-top: 30px; }
 
-.summary-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; }
+.summary-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
 .summary-card { min-height: 172px; padding: 20px; border: 1px solid #e5e4e8; border-radius: 24px; background: #fff; box-shadow: 0 10px 30px rgb(29 28 35 / 4%); }
 .summary-card--hero { color: white; border-color: transparent; background: linear-gradient(145deg, #9f2d5d, #7c204c 70%, #63203f); box-shadow: 0 18px 34px rgb(125 32 77 / 20%); }
 .summary-icon { display: grid; width: 38px; height: 38px; place-items: center; margin-bottom: 22px; border-radius: 12px; color: white; background: rgb(255 255 255 / 18%); }
@@ -148,6 +148,7 @@ button { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
 .summary-card > strong { display: block; margin-bottom: 6px; font-size: clamp(1.32rem, 2vw, 1.72rem); letter-spacing: -.035em; }
 .summary-card > span { color: #97949e; font-size: .73rem; }
 .summary-card--hero > span { color: #e7bfd0; }
+.product-usage { display: block; margin-top: 3px; font-size: .78rem; font-weight: 400; }
 
 .dashboard-grid { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(280px, 1fr); gap: 20px; }
 .panel { border: 1px solid #e5e4e8; border-radius: 24px; background: #fff; box-shadow: 0 10px 30px rgb(29 28 35 / 4%); }
@@ -894,4 +895,10 @@ button,
   .dark .auth-card,
   .dark .sidebar,
   .dark .topbar { background: #211f23; }
+}
+
+@media (max-width: 480px) {
+  .topbar { flex-wrap: wrap; gap: 12px; }
+  .topbar-actions { width: 100%; }
+  .topbar-actions .month-switcher { margin-right: auto; }
 }
